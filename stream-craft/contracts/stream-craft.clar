@@ -18,6 +18,8 @@
 (define-constant ERR-INVALID-BATCH-SIZE (err u1013))
 (define-constant ERR-OPERATION-FAILED (err u1014))
 (define-constant ERR-INVALID-SIGNATURE (err u1015))
+(define-constant ERR-INSUFFICIENT-BALANCE (err u1016))
+(define-constant ERR-UNLOCK-NOT-READY (err u1017))
 
 ;; Contract Constants
 (define-constant CONTRACT-OWNER tx-sender)
@@ -171,7 +173,10 @@
 (define-private (check-rebalance-needed)
     (let ((last-rebalance (var-get last-rebalance-block)))
         (if (>= (- block-height last-rebalance) u1440) ;; 10 days
-            (trigger-rebalance)
+            (begin
+                (var-set last-rebalance-block block-height)
+                (log-event "rebalance-triggered" tx-sender u0 "automatic")
+                (ok true))
             (ok true))))
 
 (define-private (trigger-rebalance)
@@ -299,11 +304,9 @@
             (map-set user-governance-power tx-sender 
                 (+ (default-to u0 (map-get? user-governance-power tx-sender)) governance-power)))
         
-        ;; Log event
-        (log-event "attestation" tx-sender amount "scid-minted")
-        
-        ;; Trigger rebalancing if needed
-        (let ((rebalance-result (check-rebalance-needed)))
+        ;; Log event and trigger rebalancing
+        (let ((event-id (log-event "attestation" tx-sender amount "scid-minted"))
+              (rebalance-result (check-rebalance-needed)))
             (ok amount))))
 
 (define-public (lock-sctrep-for-vetrust (amount uint) (lock-duration uint))
@@ -315,4 +318,187 @@
         (asserts! (<= lock-duration MAX-LOCK-PERIOD) ERR-LOCK-PERIOD-INVALID)
         
         (let ((user-sctrep (default-to u0 (map-get? user-sctrep-balance tx-sender)))
-              (unlock-block (+
+              (unlock-block (+ block-height lock-duration))
+              (vetrust-amount (/ (* amount lock-duration) MAX-LOCK-PERIOD))) ;; Longer locks = more veTrust
+            
+            ;; Check user has sufficient SCTREP balance
+            (asserts! (>= user-sctrep amount) ERR-INSUFFICIENT-BALANCE)
+            
+            ;; Update user balances
+            (map-set user-sctrep-balance tx-sender (- user-sctrep amount))
+            (map-set user-vetrust-balance tx-sender 
+                (+ (default-to u0 (map-get? user-vetrust-balance tx-sender)) vetrust-amount))
+            
+            ;; Set lock period
+            (map-set user-lock-periods tx-sender {
+                amount: amount,
+                unlock-block: unlock-block,
+                lock-duration: lock-duration
+            })
+            
+            ;; Update supplies
+            (var-set total-sctrep-supply (- (var-get total-sctrep-supply) amount))
+            (var-set total-vetrust-supply (+ (var-get total-vetrust-supply) vetrust-amount))
+            
+            (update-cooldown tx-sender)
+            (log-event "vetrust-lock" tx-sender amount "locked")
+            (ok vetrust-amount))))
+
+(define-public (unlock-vetrust)
+    (begin
+        (try! (check-protocol-not-paused))
+        
+        (let ((lock-info (unwrap! (map-get? user-lock-periods tx-sender) ERR-INSUFFICIENT-BALANCE))
+              (user-vetrust (default-to u0 (map-get? user-vetrust-balance tx-sender))))
+            
+            ;; Check if unlock period has passed
+            (asserts! (>= block-height (get unlock-block lock-info)) ERR-UNLOCK-NOT-READY)
+            
+            ;; Return locked SCTREP
+            (map-set user-sctrep-balance tx-sender 
+                (+ (default-to u0 (map-get? user-sctrep-balance tx-sender)) (get amount lock-info)))
+            
+            ;; Remove veTrust
+            (map-set user-vetrust-balance tx-sender u0)
+            
+            ;; Clear lock period
+            (map-delete user-lock-periods tx-sender)
+            
+            ;; Update supplies
+            (var-set total-sctrep-supply (+ (var-get total-sctrep-supply) (get amount lock-info)))
+            (var-set total-vetrust-supply (- (var-get total-vetrust-supply) user-vetrust))
+            
+            (log-event "vetrust-unlock" tx-sender (get amount lock-info) "unlocked")
+            (ok (get amount lock-info)))))
+
+(define-public (claim-trust-rewards)
+    (begin
+        (try! (check-protocol-not-paused))
+        
+        (let ((last-claim (default-to u0 (map-get? user-last-claim-block tx-sender)))
+              (blocks-since-claim (- block-height last-claim))
+              (base-trust (calculate-user-trust tx-sender blocks-since-claim))
+              (boosted-trust (apply-trust-boost base-trust tx-sender)))
+            
+            ;; Update user trust earned
+            (map-set user-trust-earned tx-sender 
+                (+ (default-to u0 (map-get? user-trust-earned tx-sender)) boosted-trust))
+            
+            ;; Update SCTREP balance (trust rewards)
+            (map-set user-sctrep-balance tx-sender 
+                (+ (default-to u0 (map-get? user-sctrep-balance tx-sender)) boosted-trust))
+            
+            ;; Update claim block
+            (map-set user-last-claim-block tx-sender block-height)
+            
+            ;; Update total supply
+            (var-set total-sctrep-supply (+ (var-get total-sctrep-supply) boosted-trust))
+            
+            (log-event "trust-claimed" tx-sender boosted-trust "rewards")
+            (ok boosted-trust))))
+
+(define-public (cross-chain-bridge (target-chain (string-ascii 16)) (amount uint))
+    (begin
+        (try! (check-protocol-not-paused))
+        (try! (check-cooldown tx-sender))
+        (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+        
+        (let ((bridge-info (unwrap! (map-get? chain-bridges target-chain) ERR-INVALID-CHAIN))
+              (user-balance (default-to u0 (map-get? user-scid-balance tx-sender)))
+              (bridge-fee (/ (* amount BRIDGE-FEE) BASIS-POINTS))
+              (net-amount (- amount bridge-fee)))
+            
+            ;; Check bridge is active
+            (asserts! (get is-active bridge-info) ERR-BRIDGE-ERROR)
+            
+            ;; Check user has sufficient balance
+            (asserts! (>= user-balance amount) ERR-INSUFFICIENT-BALANCE)
+            
+            ;; Deduct from user balance
+            (map-set user-scid-balance tx-sender (- user-balance amount))
+            
+            ;; Update bridge stats
+            (map-set chain-bridges target-chain 
+                (merge bridge-info {
+                    total-bridged: (+ (get total-bridged bridge-info) net-amount),
+                    fees-collected: (+ (get fees-collected bridge-info) bridge-fee)
+                }))
+            
+            ;; Update total fees
+            (var-set total-fees-collected (+ (var-get total-fees-collected) bridge-fee))
+            
+            (update-cooldown tx-sender)
+            (log-event "bridge-transfer" tx-sender net-amount target-chain)
+            (ok net-amount))))
+
+(define-public (batch-operation (operation-type (string-ascii 32)) (amounts (list 50 uint)) (users (list 50 principal)))
+    (begin
+        (asserts! (is-admin) ERR-NOT-AUTHORIZED)
+        (try! (check-protocol-not-paused))
+        
+        (let ((batch-id (var-get batch-counter))
+              (total-amount (fold + amounts u0)))
+            
+            ;; Validate batch size
+            (asserts! (<= (len amounts) MAX-BATCH-SIZE) ERR-INVALID-BATCH-SIZE)
+            (asserts! (is-eq (len amounts) (len users)) ERR-INVALID-BATCH-SIZE)
+            
+            ;; Create batch operation record
+            (map-set batch-operations batch-id {
+                operator: tx-sender,
+                operation-type: operation-type,
+                total-amount: total-amount,
+                processed-count: u0,
+                status: "initiated"
+            })
+            
+            (var-set batch-counter (+ batch-id u1))
+            (log-event "batch-operation" tx-sender total-amount operation-type)
+            (ok batch-id))))
+
+;; Read-only Functions
+(define-read-only (get-user-balances (user principal))
+    {
+        scid: (default-to u0 (map-get? user-scid-balance user)),
+        sctrep: (default-to u0 (map-get? user-sctrep-balance user)),
+        vetrust: (default-to u0 (map-get? user-vetrust-balance user)),
+        governance-power: (default-to u0 (map-get? user-governance-power user))
+    })
+
+(define-read-only (get-protocol-stats)
+    {
+        total-scid-supply: (var-get total-scid-supply),
+        total-sctrep-supply: (var-get total-sctrep-supply),
+        total-vetrust-supply: (var-get total-vetrust-supply),
+        total-fees-collected: (var-get total-fees-collected),
+        protocol-paused: (var-get protocol-paused),
+        protocol-version: (var-get protocol-version)
+    })
+
+(define-read-only (get-network-info (network-id uint))
+    (map-get? supported-networks network-id))
+
+(define-read-only (get-user-lock-info (user principal))
+    (map-get? user-lock-periods user))
+
+(define-read-only (get-bridge-info (chain (string-ascii 16)))
+    (map-get? chain-bridges chain))
+
+(define-read-only (calculate-pending-trust (user principal))
+    (let ((last-claim (default-to u0 (map-get? user-last-claim-block user)))
+          (blocks-since-claim (- block-height last-claim)))
+        (if (> blocks-since-claim u0)
+            (apply-trust-boost (calculate-user-trust user blocks-since-claim) user)
+            u0)))
+
+(define-read-only (get-event-log (event-id uint))
+    (map-get? event-logs event-id))
+
+(define-read-only (is-user-admin (user principal))
+    (or (is-eq user CONTRACT-OWNER) 
+        (default-to false (map-get? admin-permissions user))))
+
+;; Initialize contract
+(begin
+    (initialize-security-params)
+    (var-set last-rebalance-block block-height))
